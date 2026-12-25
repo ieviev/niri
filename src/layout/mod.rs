@@ -49,7 +49,7 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
-use tile::{Tile, TileRenderElement};
+use tile::{OverviewLook, Tile, TileRenderElement};
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
 pub use self::monitor::MonitorRenderElement;
@@ -5157,6 +5157,26 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn is_overview_open(&self) -> bool {
         self.overview_open
+    }
+
+    pub fn set_overview_search(&mut self, highlight: Option<&W::Id>, matched: &[W::Id]) {
+        let open = self.overview_open;
+        for ws in self.workspaces_mut() {
+            for tile in ws.tiles_mut() {
+                let look = open.then(|| overview_look(tile.window().id(), highlight, matched));
+                tile.set_overview_look(look);
+            }
+        }
+    }
+}
+
+fn overview_look<Id: PartialEq>(id: &Id, highlight: Option<&Id>, matched: &[Id]) -> OverviewLook {
+    if highlight == Some(id) {
+        OverviewLook::Highlighted
+    } else if matched.contains(id) {
+        OverviewLook::Plain
+    } else {
+        OverviewLook::Dimmed
     }
 }
 

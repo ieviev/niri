@@ -20,7 +20,7 @@ use smithay::backend::input::{
     TabletToolTipState, TouchEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
-use smithay::desktop::layer_map_for_output;
+use smithay::desktop::{layer_map_for_output, LayerSurface};
 use smithay::input::dnd::DnDGrab;
 use smithay::input::keyboard::{
     keysyms, FilterResult, KeyboardSource, Keysym, Layout, ModifiersState,
@@ -62,6 +62,8 @@ use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, Niri, PointerVisibility, State};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
 use crate::ui::mru::{WindowMru, WindowMruUi};
+use crate::ui::overview_search::{navigate, Nav};
+use crate::ui::overview_search_panel::MAX_ROWS;
 use crate::ui::screenshot_ui::ScreenshotUi;
 use crate::utils::{center, get_monotonic_time, with_toplevel_role, CastSessionId, ResizeEdge};
 use crate::window::mapped::MappedId;
@@ -725,6 +727,11 @@ impl State {
                         &mut this.niri.pending_release_binds,
                         key_code,
                     );
+                }
+
+                if pressed && this.overview_search_key(modified, *mods, time) {
+                    this.niri.suppressed_keys.insert(key_code);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 if pressed && modified == Some(Keysym::Escape) {
@@ -5216,6 +5223,78 @@ impl State {
         grab.is::<PickWindowGrab>() || grab.is::<PickColorGrab>() || Self::is_dnd_grab(grab)
     }
 
+    fn overview_search_key(
+        &mut self,
+        keysym: Option<Keysym>,
+        mods: ModifiersState,
+        time: InputTime,
+    ) -> bool {
+        if !self.niri.keyboard_focus.is_overview() || mods.ctrl || mods.alt || mods.logo {
+            return false;
+        }
+        let Some(keysym) = keysym else {
+            return false;
+        };
+        if self.niri.overview_search.is_active() {
+            self.overview_search_edit(keysym, time)
+        } else {
+            self.overview_search_start(keysym)
+        }
+    }
+
+    fn overview_search_start(&mut self, keysym: Keysym) -> bool {
+        let Some(c) = keysym.key_char().filter(|c| !c.is_control()) else {
+            return false;
+        };
+        if self.focus_on_type_surface().is_some() {
+            return false;
+        }
+        self.niri.overview_search.push(c);
+        self.niri.queue_redraw_all();
+        true
+    }
+
+    fn overview_search_edit(&mut self, keysym: Keysym, time: InputTime) -> bool {
+        match keysym {
+            Keysym::Escape => self.niri.overview_search.clear(),
+            Keysym::BackSpace => self.niri.overview_search.pop(),
+            Keysym::Return | Keysym::KP_Enter => {
+                self.activate_overview_selection();
+                self.niri.overview_search.clear();
+                self.do_action(Action::ToggleOverview, false, time);
+                return true;
+            }
+            _ => {
+                if let Some(nav) = overview_nav(keysym) {
+                    self.overview_navigate(nav);
+                } else if let Some(c) = keysym.key_char().filter(|c| !c.is_control()) {
+                    self.niri.overview_search.push(c);
+                } else {
+                    return false;
+                }
+            }
+        }
+        self.niri.queue_redraw_all();
+        true
+    }
+
+    fn overview_navigate(&mut self, nav: Nav) {
+        let entries = self.niri.overview_entries();
+        let Some(current) = self.niri.overview_selected_index(&entries) else {
+            return;
+        };
+        if let Some(target) = navigate(nav, current, entries.len(), MAX_ROWS) {
+            self.niri.overview_search.select(target);
+        }
+    }
+
+    fn activate_overview_selection(&mut self) {
+        let entries = self.niri.overview_entries();
+        if let Some(selected) = self.niri.overview_selected_index(&entries) {
+            self.niri.layout.activate_window(&entries[selected].0);
+        }
+    }
+
     /// Updates focus according to the focus-on-type-in-overview layer rule.
     ///
     /// `keysym` is the modified keysym that just got pressed.
@@ -5247,35 +5326,30 @@ impl State {
             return false;
         }
 
-        // Find the surface to focus.
-        //
-        // The focus is on the overview, so we know there are no exclusive or grabbing
-        // layer surfaces.
-        let Some(surface) = self.niri.layout.active_output().and_then(|output| {
-            let layers = layer_map_for_output(output);
-
-            // The order matches how update_keyboard_focus() generally works.
-            let overlay = layers.layers_on(Layer::Overlay).rev();
-            let top = layers.layers_on(Layer::Top).rev();
-            let surface = overlay.chain(top).find(|surface| {
-                if surface.cached_state().keyboard_interactivity
-                    != wlr_layer::KeyboardInteractivity::OnDemand
-                {
-                    return false;
-                }
-
-                self.niri
-                    .mapped_layer_surfaces
-                    .get(surface)
-                    .is_some_and(|mapped| mapped.rules().focus_on_type_in_overview)
-            });
-            surface.cloned()
-        }) else {
+        let Some(surface) = self.focus_on_type_surface() else {
             return false;
         };
 
         self.niri.layer_shell_on_demand_focus = Some(surface);
         true
+    }
+
+    fn focus_on_type_surface(&self) -> Option<LayerSurface> {
+        let output = self.niri.layout.active_output()?;
+        let layers = layer_map_for_output(output);
+
+        let overlay = layers.layers_on(Layer::Overlay).rev();
+        let top = layers.layers_on(Layer::Top).rev();
+        let surface = overlay.chain(top).find(|surface| {
+            surface.cached_state().keyboard_interactivity
+                == wlr_layer::KeyboardInteractivity::OnDemand
+                && self
+                    .niri
+                    .mapped_layer_surfaces
+                    .get(surface)
+                    .is_some_and(|mapped| mapped.rules().focus_on_type_in_overview)
+        });
+        surface.cloned()
     }
 }
 
@@ -6206,6 +6280,18 @@ fn grab_allows_hot_corner(grab: &(dyn PointerGrab<State> + 'static)) -> bool {
     }
 
     true
+}
+
+fn overview_nav(keysym: Keysym) -> Option<Nav> {
+    match keysym {
+        Keysym::Left | Keysym::Up => Some(Nav::Prev),
+        Keysym::Right | Keysym::Down => Some(Nav::Next),
+        Keysym::Home => Some(Nav::First),
+        Keysym::End => Some(Nav::Last),
+        Keysym::Page_Up => Some(Nav::PagePrev),
+        Keysym::Page_Down => Some(Nav::PageNext),
+        _ => None,
+    }
 }
 
 fn hardcoded_overview_binds<'a>() -> impl Iterator<Item = &'a Bind> + Clone {

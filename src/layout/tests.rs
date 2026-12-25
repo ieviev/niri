@@ -4929,3 +4929,14 @@ proptest! {
         check_ops_with_options(options, ops);
     }
 }
+
+#[test]
+fn overview_look_highlights_then_matches_then_dims() {
+    assert_eq!(
+        overview_look(&1, Some(&1), &[1, 2]),
+        OverviewLook::Highlighted
+    );
+    assert_eq!(overview_look(&2, Some(&1), &[1, 2]), OverviewLook::Plain);
+    assert_eq!(overview_look(&3, Some(&1), &[1, 2]), OverviewLook::Dimmed);
+    assert_eq!(overview_look(&3, None, &[1, 2, 3]), OverviewLook::Plain);
+}

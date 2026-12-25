@@ -35,6 +35,15 @@ use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewLook {
+    Plain,
+    Highlighted,
+    Dimmed,
+}
+
+const OVERVIEW_DIM_ALPHA: f32 = 0.4;
+
 /// Toplevel window with decorations.
 #[derive(Debug)]
 pub struct Tile<W: LayoutElement> {
@@ -46,6 +55,8 @@ pub struct Tile<W: LayoutElement> {
 
     /// The focus ring around the window.
     focus_ring: FocusRing,
+
+    overview_look: Option<OverviewLook>,
 
     /// The shadow around the window.
     shadow: Shadow,
@@ -197,6 +208,7 @@ impl<W: LayoutElement> Tile<W> {
             window,
             border: FocusRing::new(border_config.into()),
             focus_ring: FocusRing::new(focus_ring_config),
+            overview_look: None,
             shadow: Shadow::new(shadow_config),
             sizing_mode,
             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), fullscreen_backdrop_color),
@@ -474,6 +486,19 @@ impl<W: LayoutElement> Tile<W> {
                 .is_some_and(|anim| anim.is_between_workspaces)
     }
 
+    pub fn set_overview_look(&mut self, look: Option<OverviewLook>) {
+        self.overview_look = look;
+    }
+
+    fn overview_highlighted(&self) -> bool {
+        self.overview_look == Some(OverviewLook::Highlighted)
+    }
+
+    fn focus_ring_on(&self, focus_ring: bool) -> bool {
+        self.overview_look
+            .map_or(focus_ring, |look| look == OverviewLook::Highlighted)
+    }
+
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
         let rules = self.window.rules();
         let animated_tile_size = self.animated_tile_size();
@@ -545,8 +570,8 @@ impl<W: LayoutElement> Tile<W> {
         let radius = radius.expanded_by(self.focus_ring.width() as f32);
         self.focus_ring.update_render_elements(
             animated_tile_size,
-            is_active,
-            !draw_focus_ring_with_background,
+            self.focus_ring_on(is_active),
+            !draw_focus_ring_with_background || self.overview_highlighted(),
             self.window.is_urgent(),
             view_rect,
             radius,
@@ -1088,6 +1113,11 @@ impl<W: LayoutElement> Tile<W> {
             let p = fullscreen_progress as f32;
             alpha * (1. - p) + 1. * p
         };
+        let win_alpha = if self.overview_look == Some(OverviewLook::Dimmed) {
+            win_alpha * OVERVIEW_DIM_ALPHA
+        } else {
+            win_alpha
+        };
 
         // This is here rather than in render_offset() because render_offset() is currently assumed
         // by the code to be temporary. So, for example, interactive move will try to "grab" the
@@ -1100,6 +1130,13 @@ impl<W: LayoutElement> Tile<W> {
         let bob_offset = self.bob_offset();
         let location = location + bob_offset;
         xray_pos = xray_pos.offset(bob_offset);
+
+        let draw_focus_ring = self.focus_ring_on(focus_ring) && expanded_progress < 1.;
+        let highlighted = self.overview_highlighted();
+        if draw_focus_ring && highlighted {
+            self.focus_ring
+                .render(ctx.renderer, location, &mut |elem| push(elem.into()));
+        }
 
         let window_loc = self.window_loc();
         let window_size = self.window_size();
@@ -1335,7 +1372,7 @@ impl<W: LayoutElement> Tile<W> {
         // being outside the monitor or obscured by a solid colored bar, but it is visible under
         // semitransparent bars in maximized state (which is a bit weird) and in the overview (also
         // a bit weird).
-        if focus_ring && expanded_progress < 1. {
+        if draw_focus_ring && !highlighted {
             self.focus_ring
                 .render(ctx.renderer, location, &mut |elem| push(elem.into()));
         }

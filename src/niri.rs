@@ -187,6 +187,8 @@ use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
+use crate::ui::overview_search::{self, OverviewSearch};
+use crate::ui::overview_search_panel;
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
@@ -469,6 +471,7 @@ pub struct Niri {
 
     pub window_mru_ui: WindowMruUi,
     pub pending_mru_commit: Option<PendingMruCommit>,
+    pub overview_search: OverviewSearch,
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
@@ -3164,6 +3167,7 @@ impl Niri {
 
             window_mru_ui,
             pending_mru_commit: None,
+            overview_search: OverviewSearch::default(),
 
             pick_window: None,
             pick_color: None,
@@ -4787,6 +4791,7 @@ impl Niri {
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
         self.update_xray_render_elements(output);
+        self.update_overview_search_look();
         self.layout.update_render_elements(output);
 
         for (out, state) in self.output_state.iter_mut() {
@@ -5057,6 +5062,17 @@ impl Niri {
         // Then, the Alt-Tab switcher.
         self.window_mru_ui
             .render_output(self, output, ctx.r(), &mut |elem| push(elem.into()));
+
+        if self.layout.is_overview_open() {
+            let entries = self.overview_entries();
+            let labels: Vec<String> = entries.iter().map(|(_, label)| label.clone()).collect();
+            let selected = self.overview_selected_index(&entries);
+            let query = self.overview_search.query();
+            match overview_search_panel::render(ctx.renderer, output, query, &labels, selected) {
+                Ok(elem) => push(elem.into()),
+                Err(err) => warn!("error rendering overview search panel: {err:?}"),
+            }
+        }
 
         // Don't draw the focus ring on the workspaces while interactively moving above those
         // workspaces, since the interactively-moved window already has a focus ring.
@@ -8073,6 +8089,84 @@ impl Niri {
 
     pub fn cancel_mru(&mut self) {
         self.close_mru(MruCloseRequest::Cancel);
+    }
+
+    fn update_overview_search_look(&mut self) {
+        if !self.layout.is_overview_open() {
+            self.overview_search.clear();
+            self.layout.set_overview_search(None, &[]);
+            return;
+        }
+        let entries = self.overview_entries();
+        let highlight = self
+            .overview_selected_index(&entries)
+            .map(|selected| entries[selected].0.clone());
+        let matched: Vec<_> = entries.into_iter().map(|(id, _)| id).collect();
+        self.layout
+            .set_overview_search(highlight.as_ref(), &matched);
+    }
+
+    pub fn overview_selected_index(
+        &self,
+        entries: &[(smithay::desktop::Window, String)],
+    ) -> Option<usize> {
+        if let Some(selected) = self.overview_search.selection() {
+            return (selected < entries.len()).then_some(selected);
+        }
+        let focused = self.layout.focus().map(crate::layout::LayoutElement::id);
+        entries.iter().position(|(id, _)| Some(id) == focused)
+    }
+
+    pub fn overview_entries(&self) -> Vec<(smithay::desktop::Window, String)> {
+        let query = self.overview_search.query();
+        let monitors = self.overview_monitors();
+        let multi_monitor = monitors.len() > 1;
+        let mut entries = Vec::new();
+        for (mon, ws_idx, ws) in self.layout.workspaces() {
+            let Some(mon) = mon else { continue };
+            let mon_num = monitors
+                .iter()
+                .position(|m| m == mon.output())
+                .expect("workspace monitor is listed in overview_monitors")
+                + 1;
+            let ws_num = ws_idx + 1;
+            for mapped in ws.windows() {
+                let (title, app_id) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                    (
+                        role.title.clone().unwrap_or_default(),
+                        role.app_id.clone().unwrap_or_default(),
+                    )
+                });
+                if !overview_search::matches(query, mon_num, ws_num, &title, &app_id) {
+                    continue;
+                }
+                let prefix = if multi_monitor {
+                    format!("{mon_num}:")
+                } else {
+                    String::new()
+                };
+                let label = format!("{prefix}{ws_num} {app_id}  {title}");
+                let id = crate::layout::LayoutElement::id(mapped).clone();
+                entries.push((id, label));
+            }
+        }
+        entries
+    }
+
+    fn overview_monitors(&self) -> Vec<Output> {
+        let mut outputs: Vec<Output> = Vec::new();
+        for (mon, _, _) in self.layout.workspaces() {
+            if let Some(mon) = mon {
+                if !outputs.contains(mon.output()) {
+                    outputs.push(mon.output().clone());
+                }
+            }
+        }
+        outputs.sort_by_key(|o| {
+            let p = o.current_location();
+            (p.x, p.y)
+        });
+        outputs
     }
 
     /// Apply a pending MRU commit immediately.
